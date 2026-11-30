@@ -113,7 +113,7 @@ class Track:
     smoother: OneEuroFilter
     center: np.ndarray
     last_seen: float
-    enhanced: np.ndarray | None = None
+    detail: tuple[np.ndarray, np.ndarray] | None = None
 
 
 @dataclass
@@ -235,6 +235,23 @@ def box_mask(size: int, blur: float) -> np.ndarray:
     mask[:, :border] = 0
     mask[:, -border:] = 0
     return cv2.GaussianBlur(mask, (0, 0), blur_amount * 0.25)
+
+
+def apply_detail(current: np.ndarray, source: np.ndarray, residual: np.ndarray) -> np.ndarray:
+    """Adds what the face model changed to the live crop, fading it where the face moved since the model ran.
+
+    Pasting the model's output itself shows a face from up to a few frames ago, which trails behind
+    expressions; the residual keeps mouth and eyes live while texture updates at the model's rate.
+    """
+    small = (current.shape[1] // 4, current.shape[0] // 4)
+    change = cv2.absdiff(
+        cv2.resize(cv2.cvtColor(current, cv2.COLOR_BGR2GRAY), small, interpolation=cv2.INTER_AREA),
+        cv2.resize(cv2.cvtColor(source, cv2.COLOR_BGR2GRAY), small, interpolation=cv2.INTER_AREA),
+    )
+    change = cv2.GaussianBlur(change.astype(np.float32), (0, 0), 1.5)
+    weight = np.clip(1.0 - (change - 6.0) / 18.0, 0.0, 1.0)
+    weight = cv2.resize(weight, (current.shape[1], current.shape[0]), interpolation=cv2.INTER_LINEAR)
+    return cv2.add(current, cv2.multiply(residual, cv2.merge([weight, weight, weight])), dtype=cv2.CV_8U)
 
 
 def paste_back(frame: np.ndarray, crop: np.ndarray, mask: np.ndarray, matrix: np.ndarray, amount: float) -> None:
@@ -506,7 +523,7 @@ class EnhanceWorker(threading.Thread):
                 self.pending.clear()
             for track, crop, kind in jobs:
                 started = time.perf_counter()
-                track.enhanced = self.pipeline.enhance(track, crop, kind)
+                self.pipeline.enhance(track, crop, kind)
                 self.last_ms = (time.perf_counter() - started) * 1000
 
     def stop(self) -> None:
@@ -543,11 +560,11 @@ class Pipeline:
                 self.enhancers[kind] = FaceEnhancer(kind, self.providers, self.fidelity)
             return self.enhancers[kind]
 
-    def enhance(self, track: Track, crop: np.ndarray, kind: Enhancer) -> np.ndarray:
-        enhanced = self.enhancer(kind).run(crop)
-        if track.enhanced is not None and self.temporal > 0:
-            enhanced = cv2.addWeighted(enhanced, 1.0 - self.temporal, track.enhanced, self.temporal, 0)
-        return enhanced
+    def enhance(self, track: Track, crop: np.ndarray, kind: Enhancer) -> None:
+        residual = self.enhancer(kind).run(crop).astype(np.float32) - crop.astype(np.float32)
+        if track.detail is not None and self.temporal > 0:
+            residual = cv2.addWeighted(residual, 1.0 - self.temporal, track.detail[1], self.temporal, 0)
+        track.detail = (crop, residual)
 
     @property
     def model_ms(self) -> float:
@@ -595,12 +612,17 @@ class Pipeline:
             started = time.perf_counter()
             result = self.video_effects().cleanup(result, state.cleanup)
             timings[state.cleanup.value] = (time.perf_counter() - started) * 1000
+        neural_look = state.look and state.enhancer is Enhancer.DLSS5
+        if state.look and not neural_look:
+            result, look_timings = self.apply_look(result, state)
+            timings.update(look_timings)
         if state.upscale and self.output_size is not None:
             started = time.perf_counter()
             result = self.video_effects().upscale(result, self.output_size)
             timings["vsr"] = (time.perf_counter() - started) * 1000
-        # The look runs after the upscale: at webcam resolution DLSS 5 turns noise into grain that VSR then enlarges.
-        if state.look:
+        # DLSS 5 runs after the upscale: at webcam resolution it turns noise into grain that VSR then enlarges.
+        # Face models work on fixed 512 crops, so they stay before it, where pasting and grading are cheaper.
+        if neural_look:
             result, look_timings = self.apply_look(result, state)
             timings.update(look_timings)
         return self.fit_output(result), timings
@@ -623,11 +645,11 @@ class Pipeline:
                 frame, matrix, (CROP_SIZE, CROP_SIZE), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
             )
             if self.worker is None:
-                face.track.enhanced = self.enhance(face.track, crop, state.enhancer)
+                self.enhance(face.track, crop, state.enhancer)
             else:
                 self.worker.submit(face.track, crop, state.enhancer)
-            if face.track.enhanced is not None:
-                paste_back(result, face.track.enhanced, self.mask, matrix, amount)
+            if face.track.detail is not None:
+                paste_back(result, apply_detail(crop, *face.track.detail), self.mask, matrix, amount)
         enhanced_at = time.perf_counter()
         result = self.light.apply(result, faces, state.strength)
         finished = time.perf_counter()
@@ -768,11 +790,14 @@ def draw_badge(image: np.ndarray, text: str, x: int, color: tuple[int, int, int]
 
 def stage_label(state: State) -> str:
     stages = []
+    face_look = state.look and state.enhancer is not Enhancer.DLSS5
     if state.cleanup is not Cleanup.OFF:
         stages.append(state.cleanup.value.upper())
+    if face_look:
+        stages.append(ENHANCER_LABELS[state.enhancer])
     if state.upscale:
         stages.append("VSR")
-    if state.look:
+    if state.look and not face_look:
         stages.append(ENHANCER_LABELS[state.enhancer])
     if state.frame_generation:
         stages.append("FG")
@@ -928,7 +953,7 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--frame-generation", action="store_true", help="dobra o fps com RTX Video Frame Generation")
     parser.add_argument("--no-look", action="store_true", help="comeca sem o visual (DLSS 5/GPEN/CodeFormer)")
     parser.add_argument("--fidelity", type=float, default=0.7, help="CodeFormer: 0 = mais IA, 1 = mais fiel")
-    parser.add_argument("--temporal", type=float, default=0.3, help="mistura com o rosto anterior (anti-flicker)")
+    parser.add_argument("--temporal", type=float, default=0.3, help="suaviza o detalhe do rosto entre inferencias (anti-flicker)")
     parser.add_argument("--max-faces", type=int, default=2)
     parser.add_argument("--label", action="store_true", help="comeca com o selo DLSS 5 ON/OFF")
     parser.add_argument("--split", action="store_true", help="comeca com a comparacao antes/depois")
