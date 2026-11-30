@@ -377,8 +377,8 @@ class VideoEffects:
 
     @staticmethod
     def to_gpu(frame: np.ndarray):
-        rgb = cupy.asarray(np.ascontiguousarray(frame[:, :, ::-1]))
-        return cupy.ascontiguousarray(rgb.transpose(2, 0, 1).astype(cupy.float32) / 255.0)
+        bgr = cupy.asarray(frame)
+        return cupy.ascontiguousarray(bgr[:, :, ::-1].transpose(2, 0, 1).astype(cupy.float32) / 255.0)
 
     @staticmethod
     def to_cpu(tensor) -> np.ndarray:
@@ -595,13 +595,14 @@ class Pipeline:
             started = time.perf_counter()
             result = self.video_effects().cleanup(result, state.cleanup)
             timings[state.cleanup.value] = (time.perf_counter() - started) * 1000
-        if state.look:
-            result, look_timings = self.apply_look(result, state)
-            timings.update(look_timings)
         if state.upscale and self.output_size is not None:
             started = time.perf_counter()
             result = self.video_effects().upscale(result, self.output_size)
             timings["vsr"] = (time.perf_counter() - started) * 1000
+        # The look runs after the upscale: at webcam resolution DLSS 5 turns noise into grain that VSR then enlarges.
+        if state.look:
+            result, look_timings = self.apply_look(result, state)
+            timings.update(look_timings)
         return self.fit_output(result), timings
 
     def apply_look(self, frame: np.ndarray, state: State) -> tuple[np.ndarray, dict[str, float]]:
@@ -769,10 +770,10 @@ def stage_label(state: State) -> str:
     stages = []
     if state.cleanup is not Cleanup.OFF:
         stages.append(state.cleanup.value.upper())
-    if state.look:
-        stages.append(ENHANCER_LABELS[state.enhancer])
     if state.upscale:
         stages.append("VSR")
+    if state.look:
+        stages.append(ENHANCER_LABELS[state.enhancer])
     if state.frame_generation:
         stages.append("FG")
     return " + ".join(stages) or "ORIGINAL"
