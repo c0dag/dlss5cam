@@ -110,6 +110,7 @@ private:
     ComPtr<ID3D12Resource> upload_;
     ComPtr<ID3D12Resource> readback_;
     D3D12_PLACED_SUBRESOURCE_FOOTPRINT footprint_{};
+    UINT64 stagingBytes_ = 0;
     uint8_t* uploadData_ = nullptr;
     veyra::ngx::NgxCoreHost core_;
     veyra::ngx::DlssNrRuntimeAdapter adapter_;
@@ -260,10 +261,9 @@ bool NrSession::createResources()
     depth_ = createTexture(DXGI_FORMAT_R32_FLOAT, D3D12_RESOURCE_STATE_COPY_DEST);
     if (!color_ || !output_ || !motion_ || !depth_) return fail("texture creation failed");
     const D3D12_RESOURCE_DESC desc = color_->GetDesc();
-    UINT64 total = 0;
-    device_->GetCopyableFootprints(&desc, 0, 1, 0, &footprint_, nullptr, nullptr, &total);
-    upload_ = createBuffer(D3D12_HEAP_TYPE_UPLOAD, total, D3D12_RESOURCE_STATE_GENERIC_READ);
-    readback_ = createBuffer(D3D12_HEAP_TYPE_READBACK, total, D3D12_RESOURCE_STATE_COPY_DEST);
+    device_->GetCopyableFootprints(&desc, 0, 1, 0, &footprint_, nullptr, nullptr, &stagingBytes_);
+    upload_ = createBuffer(D3D12_HEAP_TYPE_UPLOAD, stagingBytes_, D3D12_RESOURCE_STATE_GENERIC_READ);
+    readback_ = createBuffer(D3D12_HEAP_TYPE_READBACK, stagingBytes_, D3D12_RESOURCE_STATE_COPY_DEST);
     if (!upload_ || !readback_ || FAILED(upload_->Map(0, nullptr, reinterpret_cast<void**>(&uploadData_))))
         return fail("staging buffers failed");
     return zeroTexture(motion_.Get()) && zeroTexture(depth_.Get());
@@ -390,7 +390,8 @@ bool NrSession::process(const uint8_t* rgba, uint8_t* out, const VcnParams& para
     if (!execute(2) || !waitIdle()) return false;
 
     uint8_t* mapped = nullptr;
-    const D3D12_RANGE readRange{size_t(footprint_.Offset), size_t(footprint_.Offset) + rowPitch * height_};
+    // The last row is not padded to RowPitch, so rowPitch * height would overrun the buffer.
+    const D3D12_RANGE readRange{0, size_t(stagingBytes_)};
     if (FAILED(readback_->Map(0, &readRange, reinterpret_cast<void**>(&mapped)))) return fail("readback map failed");
     for (uint32_t row = 0; row < height_; ++row)
         std::memcpy(out + row * rowBytes, mapped + footprint_.Offset + row * rowPitch, rowBytes);
