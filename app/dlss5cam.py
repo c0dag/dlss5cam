@@ -290,9 +290,12 @@ class NeuralLight:
         self.key = target if self.key is None else 0.85 * self.key + 0.15 * target
 
         small = cv2.resize(frame, low_size, interpolation=cv2.INTER_AREA)
-        base = cv2.resize(cv2.GaussianBlur(small, (0, 0), 4), full_size, interpolation=cv2.INTER_LINEAR)
-        clarity = 0.6 * strength
-        image = cv2.addWeighted(frame, 1.0 + clarity, base, -clarity, 0)
+        luma = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
+        base = cv2.resize(cv2.GaussianBlur(cv2.cvtColor(small, cv2.COLOR_BGR2GRAY), (0, 0), 4), full_size,
+                          interpolation=cv2.INTER_LINEAR)
+        detail = cv2.subtract(luma, base, dtype=cv2.CV_16S)
+        boost = cv2.addWeighted(detail, 0.6 * strength, detail, 0.0, 0, dtype=cv2.CV_16S)
+        image = cv2.add(frame, cv2.merge([boost, boost, boost]), dtype=cv2.CV_8U)
 
         light = self._light_map(low_size, full_size, strength)
         light3 = cv2.merge([light, light, light])
@@ -304,10 +307,10 @@ class NeuralLight:
         glow = cv2.convertScaleAbs(glow, alpha=255.0 * 0.7 * strength)
         image = cv2.add(image, cv2.resize(glow, full_size, interpolation=cv2.INTER_LINEAR))
 
-        graded = cv2.LUT(image, self._lut(strength))
-        gray = cv2.cvtColor(cv2.cvtColor(graded, cv2.COLOR_BGR2GRAY), cv2.COLOR_GRAY2BGR)
-        saturation = 1.0 + 0.2 * strength
-        return cv2.addWeighted(graded, saturation, gray, 1.0 - saturation, 0)
+        # The contrast curve touches only luma: per-channel curves pushed skin toward orange.
+        ycrcb = cv2.cvtColor(image, cv2.COLOR_BGR2YCrCb)
+        ycrcb[:, :, 0] = cv2.LUT(ycrcb[:, :, 0], self._lut(strength))
+        return cv2.cvtColor(ycrcb, cv2.COLOR_YCrCb2BGR)
 
     @staticmethod
     def _key_target(faces: list[Face], width: int, height: int) -> np.ndarray:
@@ -333,13 +336,7 @@ class NeuralLight:
         if key not in self.luts:
             x = np.linspace(0.0, 1.0, 256, dtype=np.float32)
             contrast = x + (x * x * (3.0 - 2.0 * x) - x) * (0.5 * strength)
-            shadows = 4.0 * x * (1.0 - x) ** 2
-            highlights = 4.0 * x * x * (1.0 - x)
-            blue = contrast + strength * (0.05 * shadows - 0.04 * highlights)
-            green = contrast + strength * 0.01 * shadows
-            red = contrast + strength * (0.05 * highlights - 0.03 * shadows)
-            lut = np.stack([blue, green, red], axis=-1).reshape(256, 1, 3)
-            self.luts[key] = np.clip(lut * 255.0 + 0.5, 0, 255).astype(np.uint8)
+            self.luts[key] = np.clip(contrast * 255.0 + 0.5, 0, 255).astype(np.uint8).reshape(256, 1)
         return self.luts[key]
 
 
@@ -566,7 +563,10 @@ class Pipeline:
             return self.enhancers[kind]
 
     def enhance(self, track: Track, crop: np.ndarray, kind: Enhancer) -> None:
-        residual = self.enhancer(kind).run(crop).astype(np.float32) - crop.astype(np.float32)
+        change = self.enhancer(kind).run(crop).astype(np.float32) - crop.astype(np.float32)
+        # Only the luma of what the model changed: face GANs also warm skin tones, which read as orange.
+        luma = cv2.transform(change, np.array([[0.114, 0.587, 0.299]], np.float32))
+        residual = cv2.merge([luma, luma, luma])
         previous = track.detail
         if previous is not None and previous[1].shape == residual.shape and self.temporal > 0:
             residual = cv2.addWeighted(residual, 1.0 - self.temporal, previous[1], self.temporal, 0)
