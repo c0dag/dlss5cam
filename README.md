@@ -95,7 +95,7 @@ native\build.cmd
 ```
 
 - `requirements-vfx.txt` is optional. It adds the RTX upscale, cleanup and frame generation stages.
-- `download_models.py` fetches YuNet and checks its hash. Add `--face-models` to also fetch GPEN and CodeFormer for the legacy face modes.
+- `download_models.py` fetches YuNet and checks its hash. Add `--face-models` to also fetch the face models (GPEN 512, GPEN 256 and CodeFormer).
 - `build.cmd` fetches the NVIDIA DLSS SDK 310.9.16 headers and static NGX library from github.com/NVIDIA/DLSS, then builds `native\build\veyra_cam_nr.dll`.
 
 Then add the DLSS 5 runtime yourself:
@@ -120,11 +120,11 @@ In the calling app, pick **OBS Virtual Camera**. Don't start OBS's own virtual c
 | Key | Action |
 |---|---|
 | Space | everything on/off |
-| `N` | AI look on/off (DLSS 5, or GPEN/CodeFormer) |
+| `N` | AI look on/off (DLSS 5, or a face model) |
 | `C` | cleanup: off, denoise, deblur |
 | `U` | RTX Video Super Resolution on/off |
 | `F` | frame generation on/off (doubles the frame rate) |
-| `E` | AI look model: DLSS 5, GPEN, CodeFormer |
+| `E` | AI look model: DLSS 5, GPEN 512, GPEN 256 (fast), CodeFormer |
 | `+` / `-` | DLSS 5 intensity (0.25 to 3) |
 | `T` | DLSS 5 style (0, 1, 2) |
 | `S` | split view: original on the left, enhanced on the right |

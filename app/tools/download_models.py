@@ -41,6 +41,7 @@ MODELS = [
         False,
     ),
     Model("gpen_bfr_512", "gpen_bfr_512.onnx", f"{FACEFUSION_ASSETS}/gpen_bfr_512.onnx", HashKind.CRC32, "30505711", True),
+    Model("gpen_bfr_256", "gpen_bfr_256.onnx", f"{FACEFUSION_ASSETS}/gpen_bfr_256.onnx", HashKind.CRC32, "2189ffb5", True),
     Model("codeformer", "codeformer.onnx", f"{FACEFUSION_ASSETS}/codeformer.onnx", HashKind.CRC32, "1456f3ab", True),
 ]
 

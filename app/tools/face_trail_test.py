@@ -59,7 +59,7 @@ def panel(frame: np.ndarray, center: np.ndarray, text: str, color: tuple[int, in
 def main() -> None:
     parser = argparse.ArgumentParser(description="Compara o rosto colado (v1) com a transferencia de detalhe.")
     parser.add_argument("--source", type=Path, default=CLIP)
-    parser.add_argument("--enhancer", choices=["gpen", "codeformer"], default="gpen")
+    parser.add_argument("--enhancer", choices=["gpen", "gpen256", "codeformer"], default="gpen")
     args = parser.parse_args()
     frames, fps = make_demo_video.read_frames(args.source)
     enhancer = dlss5cam.Enhancer(args.enhancer)

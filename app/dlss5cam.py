@@ -29,8 +29,7 @@ ROOT = Path(__file__).resolve().parent.parent
 MODELS_DIR = ROOT / "models"
 SHOTS_DIR = ROOT / "shots"
 YUNET_MODEL = MODELS_DIR / "yunet" / "face_detection_yunet_2023mar.onnx"
-CROP_SIZE = 512
-FFHQ_TEMPLATE = CROP_SIZE * np.array(
+FFHQ_UNIT_TEMPLATE = np.array(
     [
         [0.37691676, 0.46864664],
         [0.62285697, 0.46912813],
@@ -55,6 +54,7 @@ BADGE_GRAY = (70, 70, 70)
 class Enhancer(enum.Enum):
     DLSS5 = "dlss5"
     GPEN = "gpen"
+    GPEN256 = "gpen256"
     CODEFORMER = "codeformer"
 
 
@@ -71,12 +71,14 @@ VFX_MISSING = "Etapas RTX desativadas: instale os extras com pip install -r requ
 ENHANCER_LABELS: dict[Enhancer, str] = {
     Enhancer.DLSS5: "DLSS 5",
     Enhancer.GPEN: "GPEN",
+    Enhancer.GPEN256: "GPEN 256",
     Enhancer.CODEFORMER: "CODEFORMER",
 }
 
 
 ENHANCER_MODELS = {
     Enhancer.GPEN: MODELS_DIR / "gpen_bfr_512" / "gpen_bfr_512.onnx",
+    Enhancer.GPEN256: MODELS_DIR / "gpen_bfr_256" / "gpen_bfr_256.onnx",
     Enhancer.CODEFORMER: MODELS_DIR / "codeformer" / "codeformer.onnx",
 }
 
@@ -213,6 +215,8 @@ class FaceEnhancer:
         options.enable_mem_pattern = False
         options.execution_mode = ort.ExecutionMode.ORT_SEQUENTIAL
         self.session = ort.InferenceSession(str(ENHANCER_MODELS[kind]), options, providers=providers)
+        self.size = int(self.session.get_inputs()[0].shape[2])
+        self.template = FFHQ_UNIT_TEMPLATE * self.size
         self.extra_inputs = {"weight": np.array(fidelity, dtype=np.float64)} if kind is Enhancer.CODEFORMER else {}
 
     @property
@@ -256,7 +260,8 @@ def apply_detail(current: np.ndarray, source: np.ndarray, residual: np.ndarray) 
 
 def paste_back(frame: np.ndarray, crop: np.ndarray, mask: np.ndarray, matrix: np.ndarray, amount: float) -> None:
     inverse = cv2.invertAffineTransform(matrix)
-    corners = np.array([[[0, 0], [CROP_SIZE, 0], [CROP_SIZE, CROP_SIZE], [0, CROP_SIZE]]], np.float32)
+    crop_size = crop.shape[0]
+    corners = np.array([[[0, 0], [crop_size, 0], [crop_size, crop_size], [0, crop_size]]], np.float32)
     corners = cv2.transform(corners, inverse)[0]
     height, width = frame.shape[:2]
     x0, y0 = np.maximum(np.floor(corners.min(axis=0)).astype(int), 0)
@@ -547,7 +552,7 @@ class Pipeline:
         self.detector = FaceDetector()
         self.tracker = FaceTracker()
         self.light = NeuralLight()
-        self.mask = box_mask(CROP_SIZE, 0.3)
+        self.masks: dict[int, np.ndarray] = {}
         self.enhancers: dict[Enhancer, FaceEnhancer] = {}
         self.enhancers_lock = threading.Lock()
         self.worker = EnhanceWorker(self) if asynchronous else None
@@ -562,9 +567,15 @@ class Pipeline:
 
     def enhance(self, track: Track, crop: np.ndarray, kind: Enhancer) -> None:
         residual = self.enhancer(kind).run(crop).astype(np.float32) - crop.astype(np.float32)
-        if track.detail is not None and self.temporal > 0:
-            residual = cv2.addWeighted(residual, 1.0 - self.temporal, track.detail[1], self.temporal, 0)
+        previous = track.detail
+        if previous is not None and previous[1].shape == residual.shape and self.temporal > 0:
+            residual = cv2.addWeighted(residual, 1.0 - self.temporal, previous[1], self.temporal, 0)
         track.detail = (crop, residual)
+
+    def mask_for(self, size: int) -> np.ndarray:
+        if size not in self.masks:
+            self.masks[size] = box_mask(size, 0.3)
+        return self.masks[size]
 
     @property
     def model_ms(self) -> float:
@@ -635,21 +646,24 @@ class Pipeline:
         detected = time.perf_counter()
         result = frame.copy()
         amount = state.strength**0.5
+        model = self.enhancer(state.enhancer)
+        mask = self.mask_for(model.size)
         for face in faces:
             matrix, _ = cv2.estimateAffinePartial2D(
-                face.landmarks, FFHQ_TEMPLATE, method=cv2.RANSAC, ransacReprojThreshold=100
+                face.landmarks, model.template, method=cv2.RANSAC, ransacReprojThreshold=100
             )
             if matrix is None:
                 continue
             crop = cv2.warpAffine(
-                frame, matrix, (CROP_SIZE, CROP_SIZE), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
+                frame, matrix, (model.size, model.size), flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
             )
             if self.worker is None:
                 self.enhance(face.track, crop, state.enhancer)
             else:
                 self.worker.submit(face.track, crop, state.enhancer)
-            if face.track.detail is not None:
-                paste_back(result, apply_detail(crop, *face.track.detail), self.mask, matrix, amount)
+            detail = face.track.detail
+            if detail is not None and detail[0].shape == crop.shape:
+                paste_back(result, apply_detail(crop, *detail), mask, matrix, amount)
         enhanced_at = time.perf_counter()
         result = self.light.apply(result, faces, state.strength)
         finished = time.perf_counter()
