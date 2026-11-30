@@ -4,6 +4,8 @@ Real-time NVIDIA DLSS 5 neural rendering on a webcam, sent to the OBS Virtual Ca
 
 The DLSS 5 part is a slim fork of [Veyra](https://github.com/Likely7/Veyra-NRVideo). It keeps only the NGX core host and the DLSS NR (Feature 18) adapter, wrapped in a small C API that a Python app calls once per frame.
 
+![Original vs DLSS 5 on a webcam-like frame](docs/images/astronaut-dlss5.jpg)
+
 > **Experimental, personal project, not affiliated with NVIDIA.**
 > - This repository ships no NVIDIA runtime. RTX 40 cards need a community-modified `nvngx_dlssnr.dll` that is unsigned, and NVIDIA's license forbids working around its technical limits.
 > - Use it at your own risk, and only with files whose source and hash you trust.
@@ -20,6 +22,28 @@ webcam (DirectShow) -> RGBA8 -> D3D12 upload -> DLSS NR (NGX Feature 18) -> read
   - performance model: 5.3-5.8 ms per frame
   - quality model: 7.5 ms per frame
   - output: 60 fps sustained
+
+## Examples
+
+All examples use the performance model on an RTX 4060 Ti. The astronaut frame is softened, darkened and JPEG-compressed first so it looks like a cheap webcam.
+
+Split view (`S` key):
+
+![Split view, original on the left and DLSS 5 on the right](docs/images/astronaut-split.jpg)
+
+Face at 2x zoom, intensity 2:
+
+![Face zoom, original vs DLSS 5](docs/images/astronaut-zoom.jpg)
+
+Intensity 1, 2 and 3 (`+` / `-` keys):
+
+![Original face next to DLSS 5 at intensity 1, 2 and 3](docs/images/intensity.jpg)
+
+It also works on things other than faces. Here are materials and light on a coffee cup, at intensity 2:
+
+![Coffee cup, original vs DLSS 5](docs/images/coffee-dlss5.jpg)
+
+To regenerate these images, run `venv\Scripts\python app\tools\make_readme_images.py`.
 
 ## Requirements
 
@@ -84,7 +108,8 @@ The UI text is in Portuguese.
 | Path | Contents |
 |---|---|
 | `app/dlss5cam.py` | Capture, the DLSS 5 call through ctypes, the legacy GPEN/CodeFormer face modes, the preview and the virtual camera output |
-| `app/tools/` | Model download, test frame generator, model benchmark, virtual camera loopback test |
+| `app/tools/` | Model download, test frame and README image generators, model benchmark, virtual camera loopback test |
+| `docs/images/` | The before/after images above |
 | `native/` | The slim Veyra fork: `src/VeyraCamNr.cpp` (D3D12 + C API), `src/Support.cpp` (minimal logging) and the files copied from Veyra |
 | `native/tools/nr_probe.py` | Runs DLSS NR on one image and times it |
 
@@ -95,6 +120,9 @@ The UI text is in Portuguese.
   - `native/include/veyra/{Result,NgxResult}.h`
   - `native/include/veyra/ngx/*.h`
 - **NVIDIA DLSS SDK.** Fetched at build time and covered by NVIDIA's license; it is not included here.
+- **Sample photos.** Both come from scikit-image's sample data:
+  - the NASA portrait of Eileen Collins (public domain)
+  - the coffee cup by Rachel Michetti (CC0)
 - **Models.** None are included, and each is downloaded at setup:
   - YuNet: MIT
   - GPEN: academic/non-commercial
