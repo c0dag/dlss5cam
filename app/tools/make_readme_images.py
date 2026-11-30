@@ -21,7 +21,7 @@ import make_demo_video  # noqa: E402
 OUTPUT = ROOT / "docs" / "images"
 OUTPUT_SIZE = (1920, 1080)
 WEBCAM_SIZE = (640, 360)
-INTENSITY = 1.5
+INTENSITY = 1.0
 INTENSITY_STEPS = (1.0, 2.0, 3.0)
 SCENES = {"trio": 244, "closeup": 428, "workshop": 449}
 
@@ -93,7 +93,7 @@ def main() -> None:
         save("stages.jpg", np.hstack([
             panel(plain_upscale(trio), half_hd, "ORIGINAL 360P", dlss5cam.BADGE_GRAY),
             panel(enhance(trio, look=False), half_hd, "RTX VSR 1080P", dlss5cam.NVIDIA_GREEN),
-            panel(enhance(trio), half_hd, "DLSS 5 + VSR 1080P", dlss5cam.NVIDIA_GREEN),
+            panel(enhance(trio), half_hd, "VSR 1080P + DLSS 5", dlss5cam.NVIDIA_GREEN),
         ]))
 
         closeup = frames["closeup"]
@@ -106,7 +106,7 @@ def main() -> None:
         zoom = lambda image: cv2.resize(crop_around(image, center, 960, 540), (1280, 720), interpolation=cv2.INTER_CUBIC)
         save("zoom.jpg", np.hstack([
             badge(zoom(plain_upscale(closeup)), "ORIGINAL 360P", dlss5cam.BADGE_GRAY),
-            badge(zoom(enhanced_closeup), "DLSS 5 + VSR 1080P", dlss5cam.NVIDIA_GREEN),
+            badge(zoom(enhanced_closeup), "VSR 1080P + DLSS 5", dlss5cam.NVIDIA_GREEN),
         ]))
 
         workshop = frames["workshop"]

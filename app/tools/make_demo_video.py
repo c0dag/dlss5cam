@@ -29,7 +29,7 @@ CLIP_START_SECONDS = 239
 CLIP_SECONDS = 9
 WEBCAM_FILTER = "crop=950:534,scale=640:360:flags=area,noise=alls=10:allf=t"
 OUTPUT_SIZE = (1920, 1080)
-INTENSITY = 1.5
+INTENSITY = 1.0
 PREVIEW_SECONDS = 5
 VIDEO = ROOT / "docs" / "demo.mp4"
 PREVIEW = ROOT / "docs" / "images" / "demo-preview.webp"
@@ -84,7 +84,7 @@ def main() -> None:
     frames, fps = read_frames(args.source or webcam_clip(CLIP_START_SECONDS))
     height = frames[0].shape[0]
     left = f"ORIGINAL {height}P {fps:.0f} FPS"
-    right = f"DLSS 5 + VSR {OUTPUT_SIZE[1]}P + FG {2 * fps:.0f} FPS"
+    right = f"VSR {OUTPUT_SIZE[1]}P + DLSS 5 + FG {2 * fps:.0f} FPS"
 
     pipeline_args = argparse.Namespace(cpu=False, fidelity=0.7, temporal=0.3, max_faces=2, nr_quality=False,
                                        output=OUTPUT_SIZE, vsr_quality="ULTRA")

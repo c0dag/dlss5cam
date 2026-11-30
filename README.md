@@ -13,7 +13,7 @@ The animation above is a preview of the [full-quality MP4](docs/demo.mp4). It sh
 ## How it works
 
 ```
-webcam -> RTX denoise/deblur -> DLSS 5 (NGX Feature 18) -> RTX Video Super Resolution -> RTX Frame Generation -> OBS Virtual Camera
+webcam -> RTX denoise/deblur -> RTX Video Super Resolution -> DLSS 5 (NGX Feature 18) -> RTX Frame Generation -> OBS Virtual Camera
 ```
 
 Every stage can be switched on and off while it runs.
@@ -26,10 +26,29 @@ Measured on an RTX 4060 Ti 8 GB, 720p in and 1080p out, including the CPU/GPU tr
 
 | Stage | Time per frame |
 |---|---|
-| RTX denoise | about 8 ms |
-| DLSS 5 (performance model) | about 6 ms |
-| RTX Video Super Resolution to 1080p | about 10 ms |
-| RTX frame generation | about 5 ms |
+| RTX denoise | about 9 ms |
+| RTX Video Super Resolution to 1080p | about 8 ms |
+| DLSS 5 at 1080p, after the upscale (performance model) | about 11 ms |
+| RTX frame generation | about 8 ms |
+
+DLSS 5 runs after the upscale. On a low-resolution, noisy frame it turns noise into grain that the upscaler then enlarges; see the comparison below.
+
+## Real-time upscaler comparison
+
+The same degraded 360p clip went through 12 techniques at 1080p output on an RTX 4060 Ti. The grids show 1:1 face crops ([video](docs/compare/grid-crop.mp4)) and whole frames ([video](docs/compare/grid-full.mp4)). This project's chains are in green.
+
+![Comparison grid, 1:1 face crops](docs/compare/grid-crop.jpg)
+
+| Technique | ms per frame | Result |
+|---|---|---|
+| EWA Lanczos, NVIDIA NIS, AMD FSR 1, FSRCNNX shaders (mpv/libplacebo) | 0.2 to 2.6 | Sharper, but compression blocks and noise stay |
+| SPAN LiveAction 2x (ONNX, DirectML fp32) | 73 | Sharper, keeps the noise; would need TensorRT for live use |
+| Real-ESRGAN x4plus | 888 | Cleanest, offline only |
+| RTX Video Super Resolution | 6 | Clean and natural, best value |
+| Denoise, then VSR, then DLSS 5 | 20 | Best real-time look |
+| DLSS 5, then VSR (old order) | 10 | Grainy skin |
+
+To reproduce it, run `app\tools\compare_upscalers.py`. It downloads and hash-checks the shaders and models and needs an FFmpeg build with libplacebo and Vulkan.
 
 With DLSS 5, upscaling and frame generation on, a 30 fps input came out at 59.9 fps through the virtual camera.
 
