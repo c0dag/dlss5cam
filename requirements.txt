@@ -1,0 +1,5 @@
+numpy
+opencv-python>=4.10,<5
+onnxruntime-directml==1.24.4
+pyvirtualcam==0.15.0
+pygrabber

@@ -1,0 +1,9 @@
+venv/
+__pycache__/
+models/
+shots/
+test/
+tmp/
+native/build/
+native/runtime/
+native/third_party/
