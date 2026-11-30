@@ -1,12 +1,12 @@
-"""Builds the README before/after images in docs/images with the DLSS 5 path.
+"""Builds the README before/after images in docs/images.
 
-Sources are public-domain or CC0 sample photos from scikit-image (the NASA portrait of
-Eileen Collins, plus the coffee cup), so no real camera frames are involved.
+Frames from Tears of Steel ((CC) Blender Foundation | mango.blender.org, CC BY 3.0) are degraded into
+a cheap 360p webcam frame first, then run through the app pipeline: RTX denoise, DLSS 5 and RTX Video
+Super Resolution to 1080p. Needs the optional extras (requirements-vfx.txt).
 """
 
 import argparse
 import sys
-import urllib.request
 from pathlib import Path
 
 import cv2
@@ -16,28 +16,36 @@ ROOT = Path(__file__).resolve().parent.parent.parent
 sys.path[:0] = [str(ROOT / "app"), str(ROOT / "app" / "tools")]
 
 import dlss5cam  # noqa: E402
-import make_test_frame  # noqa: E402
+import make_demo_video  # noqa: E402
 
-SAMPLE_DATA = "https://raw.githubusercontent.com/scikit-image/scikit-image/v0.24.0/skimage/data"
-SOURCES = ROOT / "test" / "src"
 OUTPUT = ROOT / "docs" / "images"
-FEATURED_INTENSITY = 2.0
+OUTPUT_SIZE = (1920, 1080)
+WEBCAM_SIZE = (640, 360)
+INTENSITY = 1.5
 INTENSITY_STEPS = (1.0, 2.0, 3.0)
+SCENES = {"trio": 244, "closeup": 428, "workshop": 449}
 
 
-def sample(name: str) -> np.ndarray:
-    path = SOURCES / name
-    if not path.exists():
-        path.parent.mkdir(parents=True, exist_ok=True)
-        urllib.request.urlretrieve(f"{SAMPLE_DATA}/{name}", path)
-    return cv2.imread(str(path))
+def movie_frame(seconds: float) -> np.ndarray:
+    capture = cv2.VideoCapture(str(make_demo_video.movie()))
+    capture.set(cv2.CAP_PROP_POS_MSEC, seconds * 1000)
+    _, frame = capture.read()
+    capture.release()
+    height, width = frame.shape[:2]
+    crop_width = round(height * 16 / 9)
+    left = (width - crop_width) // 2
+    return frame[:, left : left + crop_width]
 
 
-def webcam_frame() -> np.ndarray:
-    target = ROOT / "test" / "webcam_astronaut.png"
-    sample("astronaut.png")
-    make_test_frame.main(str(SOURCES / "astronaut.png"), str(target))
-    return cv2.imread(str(target))
+def webcam(frame: np.ndarray) -> np.ndarray:
+    small = cv2.resize(frame, WEBCAM_SIZE, interpolation=cv2.INTER_AREA).astype(np.float32)
+    noisy = np.clip(small + np.random.default_rng(7).normal(0, 6, small.shape), 0, 255).astype(np.uint8)
+    _, jpeg = cv2.imencode(".jpg", noisy, [cv2.IMWRITE_JPEG_QUALITY, 35])
+    return cv2.imdecode(jpeg, cv2.IMREAD_COLOR)
+
+
+def plain_upscale(frame: np.ndarray) -> np.ndarray:
+    return cv2.resize(frame, OUTPUT_SIZE, interpolation=cv2.INTER_CUBIC)
 
 
 def badge(image: np.ndarray, text: str, color: tuple[int, int, int]) -> np.ndarray:
@@ -46,16 +54,20 @@ def badge(image: np.ndarray, text: str, color: tuple[int, int, int]) -> np.ndarr
     return labeled
 
 
-def pair(before: np.ndarray, after: np.ndarray, intensity: float) -> np.ndarray:
-    return np.hstack([
-        badge(before, "ORIGINAL", dlss5cam.BADGE_GRAY),
-        badge(after, f"DLSS 5 ({intensity:.1f})", dlss5cam.NVIDIA_GREEN),
-    ])
+def panel(image: np.ndarray, size: tuple[int, int], text: str, color: tuple[int, int, int]) -> np.ndarray:
+    return badge(cv2.resize(image, size, interpolation=cv2.INTER_AREA), text, color)
+
+
+def face_center(image: np.ndarray) -> tuple[float, float]:
+    faces = dlss5cam.FaceDetector().detect(image)
+    if not faces:
+        return image.shape[1] / 2, image.shape[0] / 2
+    return tuple(faces[0].center)
 
 
 def crop_around(image: np.ndarray, center: tuple[float, float], width: int, height: int) -> np.ndarray:
     x = int(min(max(center[0] - width / 2, 0), image.shape[1] - width))
-    y = int(min(max(center[1] - height * 0.42, 0), image.shape[0] - height))
+    y = int(min(max(center[1] - height * 0.45, 0), image.shape[0] - height))
     return image[y : y + height, x : x + width]
 
 
@@ -66,34 +78,44 @@ def save(name: str, image: np.ndarray) -> None:
 
 
 def main() -> None:
-    args = argparse.Namespace(cpu=False, fidelity=0.7, temporal=0.3, max_faces=2, nr_quality=False)
+    args = argparse.Namespace(cpu=False, fidelity=0.7, temporal=0.3, max_faces=2, nr_quality=False,
+                              output=OUTPUT_SIZE, vsr_quality="ULTRA")
     pipeline = dlss5cam.Pipeline(args, asynchronous=False)
 
-    def render(frame: np.ndarray, intensity: float) -> np.ndarray:
-        return pipeline.process(frame, dlss5cam.State(intensity=intensity))[0]
+    def enhance(frame: np.ndarray, look: bool = True, intensity: float = INTENSITY) -> np.ndarray:
+        state = dlss5cam.State(intensity=intensity, look=look, cleanup=dlss5cam.Cleanup.DENOISE, upscale=True)
+        return pipeline.process(frame, state)[0]
 
     try:
-        frame = webcam_frame()
-        featured = render(frame, FEATURED_INTENSITY)
-        save("astronaut-dlss5.jpg", pair(frame, featured, FEATURED_INTENSITY))
+        frames = {name: webcam(movie_frame(seconds)) for name, seconds in SCENES.items()}
+        half_hd = (960, 540)
+        trio = frames["trio"]
+        save("stages.jpg", np.hstack([
+            panel(plain_upscale(trio), half_hd, "ORIGINAL 360P", dlss5cam.BADGE_GRAY),
+            panel(enhance(trio, look=False), half_hd, "RTX VSR 1080P", dlss5cam.NVIDIA_GREEN),
+            panel(enhance(trio), half_hd, "DLSS 5 + VSR 1080P", dlss5cam.NVIDIA_GREEN),
+        ]))
 
-        face_x, face_y = dlss5cam.FaceDetector().detect(frame)[0].center
-        shift = np.float32([[1, 0, frame.shape[1] / 2 - face_x], [0, 1, 0]])
-        centered = cv2.warpAffine(frame, shift, (frame.shape[1], frame.shape[0]), borderMode=cv2.BORDER_REFLECT)
-        split_state = dlss5cam.State(intensity=FEATURED_INTENSITY, split=True)
-        save("astronaut-split.jpg", dlss5cam.compose(centered, render(centered, FEATURED_INTENSITY), split_state))
+        closeup = frames["closeup"]
+        enhanced_closeup = enhance(closeup)
+        split_state = dlss5cam.State(split=True, cleanup=dlss5cam.Cleanup.DENOISE, upscale=True)
+        split = dlss5cam.compose(closeup, enhanced_closeup, split_state)
+        save("closeup-split.jpg", cv2.resize(split, (1280, 720), interpolation=cv2.INTER_AREA))
 
-        zoom = lambda image: cv2.resize(crop_around(image, (face_x, face_y), 640, 360), (1280, 720), interpolation=cv2.INTER_CUBIC)
-        save("astronaut-zoom.jpg", pair(zoom(frame), zoom(featured), FEATURED_INTENSITY))
+        center = face_center(enhanced_closeup)
+        zoom = lambda image: cv2.resize(crop_around(image, center, 960, 540), (1280, 720), interpolation=cv2.INTER_CUBIC)
+        save("zoom.jpg", np.hstack([
+            badge(zoom(plain_upscale(closeup)), "ORIGINAL 360P", dlss5cam.BADGE_GRAY),
+            badge(zoom(enhanced_closeup), "DLSS 5 + VSR 1080P", dlss5cam.NVIDIA_GREEN),
+        ]))
 
-        tiles = [badge(crop_around(frame, (face_x, face_y), 360, 360), "ORIGINAL", dlss5cam.BADGE_GRAY)]
+        workshop = frames["workshop"]
+        center = face_center(enhance(workshop))
+        tiles = [badge(crop_around(plain_upscale(workshop), center, 420, 420), "ORIGINAL", dlss5cam.BADGE_GRAY)]
         for intensity in INTENSITY_STEPS:
-            tile = crop_around(render(frame, intensity), (face_x, face_y), 360, 360)
+            tile = crop_around(enhance(workshop, intensity=intensity), center, 420, 420)
             tiles.append(badge(tile, f"DLSS 5 ({intensity:.1f})", dlss5cam.NVIDIA_GREEN))
         save("intensity.jpg", np.hstack(tiles))
-
-        coffee = sample("coffee.png")
-        save("coffee-dlss5.jpg", pair(coffee, render(coffee, FEATURED_INTENSITY), FEATURED_INTENSITY))
     finally:
         pipeline.close()
 
