@@ -10,12 +10,20 @@ import ctypes
 import enum
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 
 import cv2
 import numpy as np
 import onnxruntime as ort
+
+try:
+    import cupy
+    import nvvfx
+except ImportError:
+    cupy = None
+    nvvfx = None
 
 ROOT = Path(__file__).resolve().parent.parent
 MODELS_DIR = ROOT / "models"
@@ -48,6 +56,16 @@ class Enhancer(enum.Enum):
     DLSS5 = "dlss5"
     GPEN = "gpen"
     CODEFORMER = "codeformer"
+
+
+class Cleanup(enum.Enum):
+    OFF = "off"
+    DENOISE = "denoise"
+    DEBLUR = "deblur"
+
+
+CLEANUP_QUALITY = {Cleanup.DENOISE: "DENOISE_HIGH", Cleanup.DEBLUR: "DEBLUR_HIGH"}
+VFX_MISSING = "Etapas RTX desativadas: instale os extras com pip install -r requirements-vfx.txt"
 
 
 ENHANCER_LABELS: dict[Enhancer, str] = {
@@ -123,6 +141,10 @@ class State:
     intensity: float = 1.0
     style: int = 0
     enhancer: Enhancer = Enhancer.DLSS5
+    look: bool = True
+    cleanup: Cleanup = Cleanup.OFF
+    upscale: bool = False
+    frame_generation: bool = False
 
 
 def ffhq_order(points: np.ndarray) -> np.ndarray:
@@ -340,6 +362,126 @@ class NeuralRendering:
         self.library.vcn_destroy()
 
 
+class VideoEffects:
+    """RTX Video Super Resolution and Video Frame Generation from NVIDIA's official nvidia-vfx package."""
+
+    def __init__(self, upscale_quality: str):
+        if nvvfx is None:
+            raise RuntimeError(VFX_MISSING)
+        self.upscale_quality = upscale_quality
+        self.super_res: dict[tuple[str, tuple[int, int], tuple[int, int]], object] = {}
+        self.generator = None
+        self.generator_size: tuple[int, int] | None = None
+        self.previous = None
+        self.last_upscale: tuple[np.ndarray, object] | None = None
+
+    @staticmethod
+    def to_gpu(frame: np.ndarray):
+        rgb = cupy.asarray(np.ascontiguousarray(frame[:, :, ::-1]))
+        return cupy.ascontiguousarray(rgb.transpose(2, 0, 1).astype(cupy.float32) / 255.0)
+
+    @staticmethod
+    def to_cpu(tensor) -> np.ndarray:
+        image = cupy.clip(tensor, 0.0, 1.0).transpose(1, 2, 0)[:, :, ::-1] * 255.0 + 0.5
+        return cupy.asnumpy(image.astype(cupy.uint8))
+
+    def _effect(self, quality: str, input_size: tuple[int, int], output_size: tuple[int, int]):
+        key = (quality, input_size, output_size)
+        if key not in self.super_res:
+            effect = nvvfx.VideoSuperRes(quality=nvvfx.VideoSuperRes.QualityLevel[quality])
+            effect.output_width, effect.output_height = output_size
+            effect.load()
+            self.super_res[key] = effect
+        return self.super_res[key]
+
+    def cleanup(self, frame: np.ndarray, mode: Cleanup) -> np.ndarray:
+        size = (frame.shape[1], frame.shape[0])
+        result = self._effect(CLEANUP_QUALITY[mode], size, size).run(self.to_gpu(frame))
+        return self.to_cpu(cupy.from_dlpack(result.image))
+
+    def upscale(self, frame: np.ndarray, output_size: tuple[int, int]) -> np.ndarray:
+        size = (frame.shape[1], frame.shape[0])
+        result = self._effect(self.upscale_quality, size, output_size).run(self.to_gpu(frame))
+        upscaled = cupy.from_dlpack(result.image).copy()
+        image = self.to_cpu(upscaled)
+        # Frame generation reuses this GPU copy instead of uploading the same frame again.
+        self.last_upscale = (image, upscaled)
+        return image
+
+    def interpolate(self, frame: np.ndarray) -> np.ndarray | None:
+        """Returns the frame halfway between the previous call's frame and this one."""
+        size = (frame.shape[1], frame.shape[0])
+        if self.generator is None or self.generator_size != size:
+            self.generator = nvvfx.VideoFrameGeneration(nvvfx.VideoFrameGeneration.Mode.MEDIUM)
+            self.generator.input_width, self.generator.input_height = size
+            self.generator.automatic_shot_change_detection_enabled = True
+            self.generator.load()
+            self.generator_size = size
+            self.previous = None
+        reuse = self.last_upscale is not None and self.last_upscale[0] is frame
+        current = self.last_upscale[1] if reuse else self.to_gpu(frame)
+        previous, self.previous = self.previous, current
+        if previous is None:
+            return None
+        return self.to_cpu(cupy.from_dlpack(self.generator.run(previous, current).image))
+
+    def reset_interpolation(self) -> None:
+        self.previous = None
+
+
+def bgr_to_nv12(frame: np.ndarray) -> np.ndarray:
+    """OpenCV releases the GIL here; letting pyvirtualcam convert BGR itself stalls the capture loop."""
+    height, width = frame.shape[:2]
+    planar = cv2.cvtColor(frame, cv2.COLOR_BGR2YUV_I420)
+    nv12 = np.empty_like(planar)
+    nv12[:height] = planar[:height]
+    quarter = height // 4
+    chroma = nv12[height:].reshape(height // 2, width // 2, 2)
+    chroma[..., 0] = planar[height : height + quarter].reshape(height // 2, width // 2)
+    chroma[..., 1] = planar[height + quarter :].reshape(height // 2, width // 2)
+    return nv12
+
+
+class OutputPacer(threading.Thread):
+    """Sends frames to the virtual camera no faster than its frame rate, so generated frames sit between real ones."""
+
+    def __init__(self, camera, fps: float):
+        super().__init__(daemon=True)
+        self.camera = camera
+        self.interval = 1.0 / fps
+        self.condition = threading.Condition()
+        self.queue: deque[np.ndarray] = deque(maxlen=3)
+        self.running = True
+        self.sent = 0
+
+    def push(self, frames: list[np.ndarray]) -> None:
+        with self.condition:
+            self.queue.extend(frames)
+            self.condition.notify()
+
+    def run(self) -> None:
+        next_send = time.perf_counter()
+        while self.running:
+            with self.condition:
+                self.condition.wait_for(lambda: self.queue or not self.running, timeout=0.5)
+                if not self.queue:
+                    continue
+                frame = self.queue.popleft()
+            nv12 = bgr_to_nv12(frame)
+            delay = next_send - time.perf_counter()
+            if delay > 0:
+                time.sleep(delay)
+            self.camera.send(nv12)
+            self.sent += 1
+            next_send = max(next_send + self.interval, time.perf_counter())
+
+    def stop(self) -> None:
+        with self.condition:
+            self.running = False
+            self.condition.notify()
+        self.join(timeout=1.0)
+
+
 class EnhanceWorker(threading.Thread):
     """Runs the face model off the video thread; the newest crop per face wins, older ones are dropped."""
 
@@ -350,7 +492,6 @@ class EnhanceWorker(threading.Thread):
         self.pending: dict[int, tuple[Track, np.ndarray, Enhancer]] = {}
         self.running = True
         self.last_ms = 0.0
-        self.runs = 0
 
     def submit(self, track: Track, crop: np.ndarray, kind: Enhancer) -> None:
         with self.condition:
@@ -367,7 +508,6 @@ class EnhanceWorker(threading.Thread):
                 started = time.perf_counter()
                 track.enhanced = self.pipeline.enhance(track, crop, kind)
                 self.last_ms = (time.perf_counter() - started) * 1000
-                self.runs += 1
 
     def stop(self) -> None:
         with self.condition:
@@ -384,6 +524,9 @@ class Pipeline:
         self.max_faces = args.max_faces
         self.nr_quality = args.nr_quality
         self.neural: NeuralRendering | None = None
+        self.output_size: tuple[int, int] | None = args.output
+        self.upscale_quality = args.vsr_quality
+        self.effects: VideoEffects | None = None
         self.detector = FaceDetector()
         self.tracker = FaceTracker()
         self.light = NeuralLight()
@@ -410,10 +553,6 @@ class Pipeline:
     def model_ms(self) -> float:
         return self.worker.last_ms if self.worker is not None else 0.0
 
-    @property
-    def model_runs(self) -> int:
-        return self.worker.runs if self.worker is not None else 0
-
     def close(self) -> None:
         if self.worker is not None:
             self.worker.stop()
@@ -428,11 +567,44 @@ class Pipeline:
             self.neural = NeuralRendering(width, height, self.nr_quality)
         started = time.perf_counter()
         result = self.neural.run(frame, state.intensity, state.style)
-        return result, {"nr": (time.perf_counter() - started) * 1000}
+        return result, {"dlss5": (time.perf_counter() - started) * 1000}
+
+    def video_effects(self) -> VideoEffects:
+        if self.effects is None:
+            self.effects = VideoEffects(self.upscale_quality)
+        return self.effects
+
+    def fit_output(self, frame: np.ndarray) -> np.ndarray:
+        if self.output_size is None or (frame.shape[1], frame.shape[0]) == self.output_size:
+            return frame
+        return cv2.resize(frame, self.output_size, interpolation=cv2.INTER_CUBIC)
+
+    def interpolate(self, frame: np.ndarray, state: State) -> np.ndarray | None:
+        if not state.enabled or not state.frame_generation:
+            if self.effects is not None:
+                self.effects.reset_interpolation()
+            return None
+        return self.video_effects().interpolate(frame)
 
     def process(self, frame: np.ndarray, state: State) -> tuple[np.ndarray, dict[str, float]]:
-        if not state.enabled or state.strength <= 0:
-            return frame, {}
+        if not state.enabled:
+            return self.fit_output(frame), {}
+        timings: dict[str, float] = {}
+        result = frame
+        if state.cleanup is not Cleanup.OFF:
+            started = time.perf_counter()
+            result = self.video_effects().cleanup(result, state.cleanup)
+            timings[state.cleanup.value] = (time.perf_counter() - started) * 1000
+        if state.look:
+            result, look_timings = self.apply_look(result, state)
+            timings.update(look_timings)
+        if state.upscale and self.output_size is not None:
+            started = time.perf_counter()
+            result = self.video_effects().upscale(result, self.output_size)
+            timings["vsr"] = (time.perf_counter() - started) * 1000
+        return self.fit_output(result), timings
+
+    def apply_look(self, frame: np.ndarray, state: State) -> tuple[np.ndarray, dict[str, float]]:
         if state.enhancer is Enhancer.DLSS5:
             return self.render_neural(frame, state)
         started = time.perf_counter()
@@ -572,7 +744,7 @@ def open_virtual_camera(width: int, height: int, fps: float):
     import pyvirtualcam
 
     try:
-        camera = pyvirtualcam.Camera(width, height, fps, fmt=pyvirtualcam.PixelFormat.BGR, backend="obs")
+        camera = pyvirtualcam.Camera(width, height, fps, fmt=pyvirtualcam.PixelFormat.NV12, backend="obs")
     except RuntimeError as error:
         print(f"[vcam] nao iniciou: {error}")
         return None
@@ -593,21 +765,36 @@ def draw_badge(image: np.ndarray, text: str, x: int, color: tuple[int, int, int]
     )
 
 
+def stage_label(state: State) -> str:
+    stages = []
+    if state.cleanup is not Cleanup.OFF:
+        stages.append(state.cleanup.value.upper())
+    if state.look:
+        stages.append(ENHANCER_LABELS[state.enhancer])
+    if state.upscale:
+        stages.append("VSR")
+    if state.frame_generation:
+        stages.append("FG")
+    return " + ".join(stages) or "ORIGINAL"
+
+
 def compose(original: np.ndarray, processed: np.ndarray, state: State) -> np.ndarray:
     if not state.split and not state.label:
         return processed
     output = processed.copy()
     margin = max(8, output.shape[1] // 80)
-    on = state.enabled and state.strength > 0
     if state.split:
+        if original.shape != output.shape:
+            original = cv2.resize(original, (output.shape[1], output.shape[0]), interpolation=cv2.INTER_CUBIC)
         half = output.shape[1] // 2
         output[:, :half] = original[:, :half]
         cv2.line(output, (half, 0), (half, output.shape[0]), (255, 255, 255), 2, cv2.LINE_AA)
         draw_badge(output, "ORIGINAL", margin, BADGE_GRAY)
-        right_label = ENHANCER_LABELS[state.enhancer] if on else "DESLIGADO"
-        draw_badge(output, right_label, half + margin, NVIDIA_GREEN if on else BADGE_GRAY)
+        right_label = stage_label(state) if state.enabled else "DESLIGADO"
+        draw_badge(output, right_label, half + margin, NVIDIA_GREEN if state.enabled else BADGE_GRAY)
         return output
-    draw_badge(output, "DLSS 5 ON" if on else "DLSS 5 OFF", margin, NVIDIA_GREEN if on else BADGE_GRAY)
+    label = f"{stage_label(state)} ON" if state.enabled else "OFF"
+    draw_badge(output, label, margin, NVIDIA_GREEN if state.enabled else BADGE_GRAY)
     return output
 
 
@@ -620,7 +807,8 @@ def draw_hud(image: np.ndarray, lines: list[str]) -> None:
 
 
 def side_by_side(original: np.ndarray, processed: np.ndarray) -> np.ndarray:
-    before, after = original.copy(), processed.copy()
+    before = cv2.resize(original, (processed.shape[1], processed.shape[0]), interpolation=cv2.INTER_CUBIC)
+    after = processed.copy()
     draw_badge(before, "DLSS 5 OFF", 12, BADGE_GRAY)
     draw_badge(after, "DLSS 5 ON", 12, NVIDIA_GREEN)
     return np.hstack([before, after])
@@ -659,12 +847,29 @@ def adjust_strength(state: State, direction: int) -> None:
 def hud_detail(timings: dict[str, float], state: State, pipeline: Pipeline) -> str:
     if not timings:
         return "passthrough"
-    if state.enhancer is Enhancer.DLSS5:
-        return f"dlss5 {timings['nr']:.1f} ms  intensidade {state.intensity:.2f}  estilo {state.style}"
-    return (
-        f"{state.enhancer.value} forca {state.strength:.1f}  ia {pipeline.model_ms:.0f} ms  "
-        f"luz {timings['light']:.0f} ms  rostos {timings['faces']}"
-    )
+    stages = "  ".join(f"{name} {value:.1f} ms" for name, value in timings.items() if name != "faces")
+    if state.look and state.enhancer is Enhancer.DLSS5:
+        return f"{stages}  intensidade {state.intensity:.2f}  estilo {state.style}"
+    if state.look:
+        return f"{stages}  ia {pipeline.model_ms:.0f} ms  forca {state.strength:.1f}"
+    return stages
+
+
+def toggle_rtx_stage(key: int, state: State, pipeline: Pipeline) -> None:
+    if nvvfx is None:
+        print(f"[rtx] {VFX_MISSING}")
+        return
+    if key == ord("c"):
+        modes = list(Cleanup)
+        state.cleanup = modes[(modes.index(state.cleanup) + 1) % len(modes)]
+        return
+    if key == ord("f"):
+        state.frame_generation = not state.frame_generation
+        return
+    if pipeline.output_size is None:
+        print("[rtx] defina a resolucao de saida para o upscale, por exemplo --output 1920x1080")
+        return
+    state.upscale = not state.upscale
 
 
 def handle_key(key: int, state: State, pipeline: Pipeline, original: np.ndarray, processed: np.ndarray) -> bool:
@@ -685,6 +890,10 @@ def handle_key(key: int, state: State, pipeline: Pipeline, original: np.ndarray,
             pipeline.enhancer(state.enhancer)
     elif key == ord("t"):
         state.style = (state.style + 1) % NR_STYLES
+    elif key == ord("n"):
+        state.look = not state.look
+    elif key in (ord("c"), ord("u"), ord("f")):
+        toggle_rtx_stage(key, state, pipeline)
     elif key in (ord("+"), ord("=")):
         adjust_strength(state, 1)
     elif key in (ord("-"), ord("_")):
@@ -710,6 +919,13 @@ def parse_args() -> argparse.Namespace:
     parser.add_argument("--intensity", type=float, default=1.0, help="dlss5: 0.25 a 3.0")
     parser.add_argument("--style", type=int, default=0, choices=range(NR_STYLES), help="dlss5: estilo 0, 1 ou 2")
     parser.add_argument("--nr-quality", action="store_true", help="dlss5: modelo de qualidade (mais lento)")
+    parser.add_argument("--output", type=parse_size, help="resolucao de saida, por exemplo 1920x1080")
+    parser.add_argument("--upscale", action="store_true", help="RTX Video Super Resolution ate --output")
+    parser.add_argument("--vsr-quality", choices=["HIGH", "ULTRA"], default="ULTRA", help="qualidade do upscale")
+    parser.add_argument("--cleanup", choices=[mode.value for mode in Cleanup], default=Cleanup.OFF.value,
+                        help="limpeza RTX antes do visual: denoise ou deblur")
+    parser.add_argument("--frame-generation", action="store_true", help="dobra o fps com RTX Video Frame Generation")
+    parser.add_argument("--no-look", action="store_true", help="comeca sem o visual (DLSS 5/GPEN/CodeFormer)")
     parser.add_argument("--fidelity", type=float, default=0.7, help="CodeFormer: 0 = mais IA, 1 = mais fiel")
     parser.add_argument("--temporal", type=float, default=0.3, help="mistura com o rosto anterior (anti-flicker)")
     parser.add_argument("--max-faces", type=int, default=2)
@@ -731,6 +947,11 @@ def main() -> None:
             print(index, name)
         return
     ort.set_default_logger_severity(3)
+    rtx_requested = args.upscale or args.frame_generation or args.cleanup != Cleanup.OFF.value
+    if rtx_requested and nvvfx is None:
+        raise SystemExit(VFX_MISSING)
+    if args.upscale and args.output is None:
+        args.output = (1920, 1080)
     state = State(
         strength=min(1.0, max(0.1, args.strength)),
         intensity=min(3.0, max(0.25, args.intensity)),
@@ -738,6 +959,10 @@ def main() -> None:
         enhancer=Enhancer(args.enhancer),
         label=args.label,
         split=args.split,
+        cleanup=Cleanup(args.cleanup),
+        look=not args.no_look,
+        upscale=args.upscale,
+        frame_generation=args.frame_generation,
     )
     pipeline = Pipeline(args, asynchronous=not args.bench)
     if state.enhancer in ENHANCER_MODELS:
@@ -756,13 +981,18 @@ def main() -> None:
         pipeline.close()
         return
 
-    vcam = None if args.no_vcam else open_virtual_camera(width, height, args.fps)
+    out_width, out_height = args.output or (width, height)
+    vcam = None if args.no_vcam else open_virtual_camera(out_width, out_height, args.fps)
+    pacer = OutputPacer(vcam, args.fps) if vcam is not None else None
+    if pacer is not None:
+        pacer.start()
     if not args.no_preview:
         cv2.namedWindow(WINDOW_TITLE, cv2.WINDOW_NORMAL)
-        cv2.resizeWindow(WINDOW_TITLE, min(width, 1280), min(height, 720))
+        cv2.resizeWindow(WINDOW_TITLE, min(out_width, 1280), min(out_height, 720))
     frame_ms = 1000.0 / args.fps
     last = time.perf_counter()
-    stats_started, stats_frames, stats_runs = last, 0, 0
+    stats_started, stats_frames = last, 0
+    output_mark, output_sent, output_fps = last, 0, 0.0
     running = True
     try:
         while running:
@@ -770,31 +1000,39 @@ def main() -> None:
             if frame is None:
                 continue
             processed, timings = pipeline.process(frame, state)
+            started = time.perf_counter()
+            middle = pipeline.interpolate(processed, state)
+            if middle is not None:
+                timings["fg"] = (time.perf_counter() - started) * 1000
             output = compose(frame, processed, state)
-            if vcam is not None:
-                vcam.send(output)
+            if pacer is not None:
+                pacer.push([compose(frame, middle, state), output] if middle is not None else [output])
             now = time.perf_counter()
             frame_ms = 0.9 * frame_ms + 0.1 * (now - last) * 1000
             last = now
+            if pacer is not None and now - output_mark >= 1.0:
+                output_fps = (pacer.sent - output_sent) / (now - output_mark)
+                output_mark, output_sent = now, pacer.sent
             if args.no_preview:
                 stats_frames += 1
                 if now - stats_started >= 5.0:
                     elapsed = now - stats_started
                     print(
-                        f"[stats] saida {stats_frames / elapsed:.1f} fps | {hud_detail(timings, state, pipeline)} | "
-                        f"{(pipeline.model_runs - stats_runs) / elapsed:.1f} rostos/s",
+                        f"[stats] entrada {stats_frames / elapsed:.1f} fps | saida {output_fps:.1f} fps | "
+                        f"{stage_label(state)} | {hud_detail(timings, state, pipeline)}",
                         flush=True,
                     )
-                    stats_started, stats_frames, stats_runs = now, 0, pipeline.model_runs
+                    stats_started, stats_frames = now, 0
                 continue
             preview = output.copy() if state.hud else output
             if state.hud:
                 status = "ON" if state.enabled else "OFF"
                 draw_hud(preview, [
-                    f"{1000 / frame_ms:.0f} fps  {status}  {hud_detail(timings, state, pipeline)}",
-                    f"vcam: {vcam.device if vcam else 'desligada'}",
-                    "[espaco] liga/desliga  [s] antes/depois  [l] selo  [e] modelo  [t] estilo  [+/-] forca  "
-                    "[p] print  [h] hud  [q] sai",
+                    f"entrada {1000 / frame_ms:.0f} fps  saida {output_fps:.0f} fps  {status}  {stage_label(state)}",
+                    hud_detail(timings, state, pipeline),
+                    f"vcam: {vcam.device if vcam else 'desligada'} {out_width}x{out_height}",
+                    "[espaco] liga  [n] visual  [c] limpeza  [u] upscale  [f] 60 fps  [e] modelo  [t] estilo  "
+                    "[+/-] forca  [s] antes/depois  [l] selo  [p] print  [h] hud  [q] sai",
                 ])
             cv2.imshow(WINDOW_TITLE, preview)
             key = cv2.waitKey(1) & 0xFF
@@ -807,6 +1045,8 @@ def main() -> None:
     finally:
         source.stop()
         pipeline.close()
+        if pacer is not None:
+            pacer.stop()
         if vcam is not None:
             vcam.close()
         cv2.destroyAllWindows()

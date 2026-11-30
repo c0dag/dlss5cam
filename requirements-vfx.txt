@@ -1,0 +1,3 @@
+# Optional RTX stages (upscale, denoise/deblur, frame generation); nvidia-vfx installs from pypi.nvidia.com
+nvidia-vfx
+cupy-cuda13x[ctk]
